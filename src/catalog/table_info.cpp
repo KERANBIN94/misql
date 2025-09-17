@@ -1,19 +1,29 @@
 #include "catalog/table_info.h"
 #include <sstream>
+#include <algorithm>
+#include <cctype>
 
 namespace misql {
 
 TableInfo::TableInfo(const std::string& name, const std::vector<ColumnDef>& columns)
     : table_name_(name), columns_(columns) {
     
-    // 构建列名到索引的映射
+    // 构建列名到索引的映射（将列名转换为大写以保持一致性）
     for (size_t i = 0; i < columns_.size(); ++i) {
-        column_name_to_index_[columns_[i].name] = i;
+        std::string upper_column_name = columns_[i].name;
+        std::transform(upper_column_name.begin(), upper_column_name.end(),
+                      upper_column_name.begin(), ::toupper);
+        column_name_to_index_[upper_column_name] = i;
     }
 }
 
 bool TableInfo::GetColumnIndex(const std::string& column_name, size_t& index) const {
-    auto it = column_name_to_index_.find(column_name);
+    // 转换列名为大写以保持一致性
+    std::string upper_column_name = column_name;
+    std::transform(upper_column_name.begin(), upper_column_name.end(),
+                  upper_column_name.begin(), ::toupper);
+
+    auto it = column_name_to_index_.find(upper_column_name);
     if (it != column_name_to_index_.end()) {
         index = it->second;
         return true;
@@ -34,7 +44,11 @@ const ColumnDef& TableInfo::GetColumn(size_t index) const {
 }
 
 bool TableInfo::HasColumn(const std::string& column_name) const {
-    return column_name_to_index_.find(column_name) != column_name_to_index_.end();
+    // 转换列名为大写以保持一致性
+    std::string upper_column_name = column_name;
+    std::transform(upper_column_name.begin(), upper_column_name.end(),
+                  upper_column_name.begin(), ::toupper);
+    return column_name_to_index_.find(upper_column_name) != column_name_to_index_.end();
 }
 
 std::string TableInfo::ToString() const {

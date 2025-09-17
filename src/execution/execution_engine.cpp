@@ -98,8 +98,10 @@ std::string PhysicalSeqScan::ToString() const {
 
 // PhysicalFilter实现
 PhysicalFilter::PhysicalFilter(std::unique_ptr<PhysicalOperator> child,
-                              std::unique_ptr<Expression> predicate)
-    : child_(std::move(child)), predicate_(std::move(predicate)) {}
+                              std::unique_ptr<Expression> predicate,
+                              Catalog* catalog, const std::string& table_name)
+    : child_(std::move(child)), predicate_(std::move(predicate)),
+      catalog_(catalog), table_name_(table_name) {}
 
 ExecutionResult PhysicalFilter::Execute() {
     auto child_result = child_->Execute();
@@ -122,15 +124,75 @@ std::string PhysicalFilter::ToString() const {
 }
 
 bool PhysicalFilter::EvaluatePredicate(const Record& record) {
-    // 简化实现：始终返回true
-    // 在完整实现中，这里会评估谓词表达式
-    return true;
+    if (!predicate_) return true;
+
+    Value result = EvaluateExpression(predicate_.get(), record);
+
+    // 如果结果是布尔类型，直接返回
+    if (result.type == DataType::BOOLEAN) {
+        return result.bool_val;
+    }
+
+    // 其他情况返回false
+    return false;
+}
+
+Value PhysicalFilter::EvaluateExpression(const Expression* expr, const Record& record) {
+    if (auto literal_expr = dynamic_cast<const LiteralExpression*>(expr)) {
+        return literal_expr->value;
+    } else if (auto column_expr = dynamic_cast<const ColumnExpression*>(expr)) {
+        // 获取表信息
+        const TableInfo* table_info = catalog_->GetTable(table_name_);
+        if (!table_info) {
+            return Value(false); // 错误情况
+        }
+
+        // 找到列索引
+        size_t column_index;
+        if (table_info->GetColumnIndex(column_expr->column_name, column_index)) {
+            if (column_index < record.values.size()) {
+                return record.values[column_index];
+            }
+        }
+
+        // 如果找不到列，返回false
+        return Value(false);
+    } else if (auto binary_expr = dynamic_cast<const BinaryExpression*>(expr)) {
+        // 递归评估二元表达式
+        Value left_val = EvaluateExpression(binary_expr->left.get(), record);
+        Value right_val = EvaluateExpression(binary_expr->right.get(), record);
+
+        // 处理各种比较操作
+        switch (binary_expr->op) {
+            case BinaryExpression::OpType::EQUAL:
+                return Value(left_val == right_val);
+            case BinaryExpression::OpType::NOT_EQUAL:
+                return Value(!(left_val == right_val));
+            case BinaryExpression::OpType::AND:
+                if (left_val.type == DataType::BOOLEAN && right_val.type == DataType::BOOLEAN) {
+                    return Value(left_val.bool_val && right_val.bool_val);
+                }
+                return Value(false);
+            case BinaryExpression::OpType::OR:
+                if (left_val.type == DataType::BOOLEAN && right_val.type == DataType::BOOLEAN) {
+                    return Value(left_val.bool_val || right_val.bool_val);
+                }
+                return Value(false);
+            default:
+                return Value(false);
+        }
+    }
+
+    // 未知表达式类型
+    return Value(false);
 }
 
 // PhysicalProject实现
 PhysicalProject::PhysicalProject(std::unique_ptr<PhysicalOperator> child,
-                                std::vector<std::unique_ptr<Expression>> expressions)
-    : child_(std::move(child)), expressions_(std::move(expressions)) {}
+                                std::vector<std::unique_ptr<Expression>> expressions,
+                                Catalog* catalog, const std::string& table_name)
+    : child_(std::move(child)), expressions_(std::move(expressions)),
+      catalog_(catalog), table_name_(table_name) {}
 
 ExecutionResult PhysicalProject::Execute() {
     auto child_result = child_->Execute();
@@ -151,9 +213,54 @@ std::string PhysicalProject::ToString() const {
 }
 
 Record PhysicalProject::ProjectRecord(const Record& record) {
-    // 简化实现：返回原记录
-    // 在完整实现中，这里会根据投影表达式生成新记录
-    return record;
+    Record projected_record;
+
+    // 根据投影表达式评估每一列
+    for (const auto& expr : expressions_) {
+        Value projected_value = EvaluateExpression(expr.get(), record);
+        projected_record.values.push_back(projected_value);
+    }
+
+    return projected_record;
+}
+
+Value PhysicalProject::EvaluateExpression(const Expression* expr, const Record& record) {
+    if (auto literal_expr = dynamic_cast<const LiteralExpression*>(expr)) {
+        return literal_expr->value;
+    } else if (auto column_expr = dynamic_cast<const ColumnExpression*>(expr)) {
+        // 获取表信息
+        const TableInfo* table_info = catalog_->GetTable(table_name_);
+        if (!table_info) {
+            return Value(0); // 错误情况，返回默认值
+        }
+
+        // 找到列索引
+        size_t column_index;
+        if (table_info->GetColumnIndex(column_expr->column_name, column_index)) {
+            if (column_index < record.values.size()) {
+                return record.values[column_index];
+            }
+        }
+
+        // 如果找不到列，返回NULL值（用INTEGER类型的0表示）
+        return Value(0);
+    } else if (auto binary_expr = dynamic_cast<const BinaryExpression*>(expr)) {
+        // 递归评估二元表达式
+        Value left_val = EvaluateExpression(binary_expr->left.get(), record);
+        Value right_val = EvaluateExpression(binary_expr->right.get(), record);
+
+        // 简化实现：只处理简单的比较操作
+        // TODO: 实现完整的二元操作评估
+        switch (binary_expr->op) {
+            case BinaryExpression::OpType::EQUAL:
+                return Value(left_val == right_val);
+            default:
+                return Value(false);
+        }
+    }
+
+    // 未知表达式类型，返回默认值
+    return Value(0);
 }
 
 // PhysicalDelete实现
@@ -236,7 +343,12 @@ std::unique_ptr<PhysicalOperator> ExecutionEngine::ConvertFilter(const LogicalFi
     if (!child) return nullptr;
 
     auto predicate = CloneExpression(logical_op->predicate.get());
-    return std::make_unique<PhysicalFilter>(std::move(child), std::move(predicate));
+
+    // 从逻辑计划中提取表名
+    std::string table_name = ExtractTableName(logical_op->child.get());
+
+    return std::make_unique<PhysicalFilter>(std::move(child), std::move(predicate),
+                                           catalog_, table_name);
 }
 
 std::unique_ptr<PhysicalOperator> ExecutionEngine::ConvertProject(const LogicalProject* logical_op) {
@@ -248,7 +360,11 @@ std::unique_ptr<PhysicalOperator> ExecutionEngine::ConvertProject(const LogicalP
         expressions.push_back(CloneExpression(expr.get()));
     }
 
-    return std::make_unique<PhysicalProject>(std::move(child), std::move(expressions));
+    // 从逻辑计划中提取表名
+    std::string table_name = ExtractTableName(logical_op->child.get());
+
+    return std::make_unique<PhysicalProject>(std::move(child), std::move(expressions),
+                                            catalog_, table_name);
 }
 
 std::unique_ptr<PhysicalOperator> ExecutionEngine::ConvertDelete(const LogicalDelete* logical_op) {
@@ -272,6 +388,19 @@ std::unique_ptr<Expression> ExecutionEngine::CloneExpression(const Expression* e
     }
 
     return nullptr;
+}
+
+std::string ExecutionEngine::ExtractTableName(const LogicalOperator* logical_op) {
+    if (auto seq_scan = dynamic_cast<const LogicalSeqScan*>(logical_op)) {
+        return seq_scan->table_name;
+    } else if (auto filter = dynamic_cast<const LogicalFilter*>(logical_op)) {
+        return ExtractTableName(filter->child.get());
+    } else if (auto project = dynamic_cast<const LogicalProject*>(logical_op)) {
+        return ExtractTableName(project->child.get());
+    }
+
+    // 如果找不到表名，返回空字符串
+    return "";
 }
 
 } // namespace misql

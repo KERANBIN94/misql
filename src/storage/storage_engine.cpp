@@ -2,6 +2,7 @@
 #include <sstream>
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 
 namespace misql {
 
@@ -50,54 +51,82 @@ Record StorageEngine::DeserializeRecord(const uint8_t* data, size_t length) {
     Record record;
     size_t offset = 0;
 
-    if (offset + sizeof(uint16_t) > length) return record;
+    // 安全检查：至少需要2个字节来存储字段数量
+    if (length < sizeof(uint16_t)) {
+        return record;
+    }
 
     // 读取字段数量
     uint16_t field_count;
     memcpy(&field_count, data + offset, sizeof(field_count));
     offset += sizeof(field_count);
 
+    // 安全检查：字段数量不应该过大
+    if (field_count > 100) {  // 合理的上限
+        return record;
+    }
+
     // 读取每个字段
-    for (uint16_t i = 0; i < field_count && offset < length; ++i) {
-        if (offset >= length) break;
+    for (uint16_t i = 0; i < field_count; ++i) {
+        // 检查是否还有足够的数据读取类型
+        if (offset >= length) {
+            break;
+        }
 
         // 读取数据类型
-        DataType type = static_cast<DataType>(data[offset]);
+        uint8_t type_byte = data[offset];
+        DataType type = static_cast<DataType>(type_byte);
         offset++;
 
         Value value;
         value.type = type;
 
+        bool success = false;
+
         switch (type) {
             case DataType::INTEGER:
                 if (offset + sizeof(int32_t) <= length) {
-                    memcpy(&value.int_val, data + offset, sizeof(value.int_val));
-                    offset += sizeof(value.int_val);
+                    memcpy(&value.int_val, data + offset, sizeof(int32_t));
+                    offset += sizeof(int32_t);
+                    success = true;
                 }
                 break;
             case DataType::BOOLEAN:
                 if (offset < length) {
                     value.bool_val = (data[offset] != 0);
                     offset++;
+                    success = true;
                 }
                 break;
             case DataType::VARCHAR:
                 if (offset + sizeof(uint16_t) <= length) {
                     uint16_t str_len;
-                    memcpy(&str_len, data + offset, sizeof(str_len));
-                    offset += sizeof(str_len);
+                    memcpy(&str_len, data + offset, sizeof(uint16_t));
+                    offset += sizeof(uint16_t);
 
-                    if (offset + str_len <= length) {
-                        value.str_val = std::string(reinterpret_cast<const char*>(data + offset), str_len);
+                    // 检查字符串长度是否合理
+                    if (str_len <= 1000 && offset + str_len <= length) {
+                        if (str_len > 0) {
+                            value.str_val = std::string(reinterpret_cast<const char*>(data + offset), str_len);
+                        } else {
+                            value.str_val = "";
+                        }
                         offset += str_len;
+                        success = true;
                     }
                 }
                 break;
             default:
+                // 未知类型，跳过此字段
                 break;
         }
 
-        record.values.push_back(value);
+        if (success) {
+            record.values.push_back(value);
+        } else {
+            // 如果反序列化失败，停止处理
+            break;
+        }
     }
 
     return record;
@@ -113,10 +142,8 @@ SlotInfo* StorageEngine::GetSlotArray(Page* page) {
 
 bool StorageEngine::InsertRecordInPage(Page* page, const std::vector<uint8_t>& serialized_record) {
     PageHeader* header = GetPageHeader(page);
-    SlotInfo* slots = GetSlotArray(page);
 
     uint16_t record_size = static_cast<uint16_t>(serialized_record.size());
-    uint16_t slot_array_size = header->slot_count * sizeof(SlotInfo);
     uint16_t required_space = record_size + sizeof(SlotInfo);
 
     // 检查是否有足够空间
@@ -124,16 +151,36 @@ bool StorageEngine::InsertRecordInPage(Page* page, const std::vector<uint8_t>& s
         return false;
     }
 
-    // 计算新记录的位置（从页末尾向前分配）
-    uint16_t record_offset = static_cast<uint16_t>(PAGE_SIZE - slot_array_size - (header->slot_count + 1) * sizeof(SlotInfo) - record_size);
+    // 简化布局：页头 + 槽位数组 + 空隙 + 记录（从页末向前）
+    // 记录从页面末尾向前存储
+    uint16_t current_records_end = PAGE_SIZE;
+
+    // 如果已有记录，找到当前记录区域的结束位置
+    SlotInfo* slots = GetSlotArray(page);
+    for (uint16_t i = 0; i < header->slot_count; ++i) {
+        if (slots[i].offset < current_records_end) {
+            current_records_end = slots[i].offset;
+        }
+    }
+
+    // 新记录的位置
+    uint16_t new_record_offset = current_records_end - record_size;
+
+    // 检查是否与槽位数组冲突
+    uint16_t slots_end = sizeof(PageHeader) + (header->slot_count + 1) * sizeof(SlotInfo);
+    if (new_record_offset < slots_end) {
+        return false;  // 空间不足
+    }
 
     // 复制记录数据
-    memcpy(page->data + record_offset, serialized_record.data(), record_size);
+    memcpy(page->data + new_record_offset, serialized_record.data(), record_size);
 
     // 添加新槽位
-    slots[header->slot_count] = SlotInfo(record_offset, record_size);
+    slots[header->slot_count] = SlotInfo(new_record_offset, record_size);
     header->slot_count++;
-    header->free_space_size -= required_space;
+
+    // 更新空闲空间（简化计算）
+    header->free_space_size = new_record_offset - slots_end;
 
     return true;
 }
@@ -155,7 +202,11 @@ std::vector<Record> StorageEngine::ReadRecordsFromPage(Page* page) {
 }
 
 bool StorageEngine::InsertRecord(const std::string& table_name, const Record& record) {
-    auto it = table_metadata_.find(table_name);
+    // 转换表名为大写以保持一致性
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = table_metadata_.find(upper_table_name);
     if (it == table_metadata_.end()) {
         return false; // 表不存在
     }
@@ -203,9 +254,13 @@ bool StorageEngine::InsertRecord(const std::string& table_name, const Record& re
 std::vector<Record> StorageEngine::ScanTable(const std::string& table_name) {
     std::vector<Record> results;
 
-    auto it = table_metadata_.find(table_name);
+    // 转换表名为大写以保持一致性
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = table_metadata_.find(upper_table_name);
     if (it == table_metadata_.end()) {
-        return results; // 表不存在
+        return results;  // 表不存在
     }
 
     // 扫描表的所有页
@@ -226,7 +281,11 @@ std::vector<Record> StorageEngine::ScanTable(const std::string& table_name) {
 }
 
 bool StorageEngine::DeleteRecords(const std::string& table_name) {
-    auto it = table_metadata_.find(table_name);
+    // 转换表名为大写以保持一致性
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = table_metadata_.find(upper_table_name);
     if (it == table_metadata_.end()) {
         return false; // 表不存在
     }
@@ -255,8 +314,12 @@ bool StorageEngine::DeleteRecords(const std::string& table_name) {
 }
 
 bool StorageEngine::CreateTableStorage(const std::string& table_name) {
+    // 转换表名为大写以保持一致性
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
     // 检查表是否已存在
-    if (table_metadata_.find(table_name) != table_metadata_.end()) {
+    if (table_metadata_.find(upper_table_name) != table_metadata_.end()) {
         return false;
     }
 
@@ -272,14 +335,18 @@ bool StorageEngine::CreateTableStorage(const std::string& table_name) {
     page->is_dirty = true;
     buffer_pool_->UnpinPage(page_id, true);
 
-    // 记录表元数据
-    table_metadata_[table_name] = TableMetadata(page_id);
+    // 记录表元数据（使用大写表名）
+    table_metadata_[upper_table_name] = TableMetadata(page_id);
 
     return true;
 }
 
 bool StorageEngine::DropTableStorage(const std::string& table_name) {
-    auto it = table_metadata_.find(table_name);
+    // 转换表名为大写以保持一致性
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = table_metadata_.find(upper_table_name);
     if (it == table_metadata_.end()) {
         return false;
     }

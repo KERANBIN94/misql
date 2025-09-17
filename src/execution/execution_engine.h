@@ -83,16 +83,20 @@ class PhysicalFilter : public PhysicalOperator {
 private:
     std::unique_ptr<PhysicalOperator> child_;
     std::unique_ptr<Expression> predicate_;
+    Catalog* catalog_;
+    std::string table_name_;
 
 public:
     PhysicalFilter(std::unique_ptr<PhysicalOperator> child,
-                   std::unique_ptr<Expression> predicate);
+                   std::unique_ptr<Expression> predicate,
+                   Catalog* catalog, const std::string& table_name);
 
     ExecutionResult Execute() override;
     std::string ToString() const override;
 
 private:
     bool EvaluatePredicate(const Record& record);
+    Value EvaluateExpression(const Expression* expr, const Record& record);
 };
 
 // 投影物理算子
@@ -100,16 +104,20 @@ class PhysicalProject : public PhysicalOperator {
 private:
     std::unique_ptr<PhysicalOperator> child_;
     std::vector<std::unique_ptr<Expression>> expressions_;
+    Catalog* catalog_;
+    std::string table_name_;  // 需要表名来获取架构信息
 
 public:
     PhysicalProject(std::unique_ptr<PhysicalOperator> child,
-                    std::vector<std::unique_ptr<Expression>> expressions);
+                    std::vector<std::unique_ptr<Expression>> expressions,
+                    Catalog* catalog, const std::string& table_name);
 
     ExecutionResult Execute() override;
     std::string ToString() const override;
 
 private:
     Record ProjectRecord(const Record& record);
+    Value EvaluateExpression(const Expression* expr, const Record& record);
 };
 
 // DELETE物理算子
@@ -151,6 +159,9 @@ private:
     std::unique_ptr<PhysicalOperator> ConvertFilter(const LogicalFilter* logical_op);
     std::unique_ptr<PhysicalOperator> ConvertProject(const LogicalProject* logical_op);
     std::unique_ptr<PhysicalOperator> ConvertDelete(const LogicalDelete* logical_op);
+
+    // 辅助方法
+    std::string ExtractTableName(const LogicalOperator* logical_op);
 };
 
 } // namespace misql
