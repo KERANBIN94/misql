@@ -43,8 +43,12 @@ cd build
 cmake ..
 cmake --build .
 
-# Windows (Visual Studio)
-cmake --build . --config Release
+# Windows
+cmake -G "Unix Makefiles" ..
+# Linux
+cmake ..
+
+make
 ```
 
 ### 运行

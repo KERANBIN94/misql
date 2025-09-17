@@ -5,6 +5,7 @@
 #include <sstream>
 #include <filesystem>
 #include <algorithm>
+#include <cctype>
 
 namespace misql {
 
@@ -31,20 +32,24 @@ Catalog::Catalog(StorageEngine* storage_engine, bool use_persistence)
 }
 
 bool Catalog::CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) {
+    // 将表名转换为大写以保持一致性（SQL标准）
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
     // 检查表是否已经存在
-    if (HasTable(table_name)) {
+    if (HasTable(upper_table_name)) {
         return false;
     }
 
     // 创建表信息
-    auto table_info = std::make_unique<TableInfo>(table_name, columns);
+    auto table_info = std::make_unique<TableInfo>(upper_table_name, columns);
 
     // 保存元数据到持久化存储
     if (use_persistence_) {
         SaveTableMetadata(*table_info);
     }
 
-    tables_[table_name] = std::move(table_info);
+    tables_[upper_table_name] = std::move(table_info);
 
     return true;
 }
@@ -54,26 +59,34 @@ bool Catalog::CreateTable(std::unique_ptr<TableInfo> table_info) {
 
     const std::string& table_name = table_info->GetTableName();
 
-    // 检查表是否已经存在
+    // 检查表是否已经存在（HasTable内部已经处理大小写转换）
     if (HasTable(table_name)) {
         return false;
     }
+
+    // 将表名转换为大写存储
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
 
     // 保存元数据到持久化存储
     if (use_persistence_) {
         SaveTableMetadata(*table_info);
     }
 
-    tables_[table_name] = std::move(table_info);
+    tables_[upper_table_name] = std::move(table_info);
     return true;
 }
 
 bool Catalog::DropTable(const std::string& table_name) {
-    auto it = tables_.find(table_name);
+    // 将表名转换为大写以保持一致性（SQL标准）
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = tables_.find(upper_table_name);
     if (it != tables_.end()) {
         // 删除持久化元数据
         if (use_persistence_) {
-            DeleteTableMetadata(table_name);
+            DeleteTableMetadata(upper_table_name);
         }
 
         tables_.erase(it);
@@ -83,7 +96,11 @@ bool Catalog::DropTable(const std::string& table_name) {
 }
 
 const TableInfo* Catalog::GetTable(const std::string& table_name) const {
-    auto it = tables_.find(table_name);
+    // 将表名转换为大写以保持一致性（SQL标准）
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+    auto it = tables_.find(upper_table_name);
     if (it != tables_.end()) {
         return it->second.get();
     }
@@ -91,7 +108,10 @@ const TableInfo* Catalog::GetTable(const std::string& table_name) const {
 }
 
 bool Catalog::HasTable(const std::string& table_name) const {
-    return tables_.find(table_name) != tables_.end();
+    // 将表名转换为大写以保持一致性（SQL标准）
+    std::string upper_table_name = table_name;
+    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+    return tables_.find(upper_table_name) != tables_.end();
 }
 
 bool Catalog::TableExists(const std::string& table_name) const {
@@ -178,10 +198,11 @@ bool Catalog::LoadMetadataFromStorage() {
                     if (column_record.values.size() >= 5 &&
                         column_record.values[0].str_val == table_name) {
 
-                        ColumnDef column;
-                        column.name = column_record.values[1].str_val;
-                        column.type = static_cast<DataType>(column_record.values[2].int_val);
-                        column.max_length = static_cast<size_t>(column_record.values[3].int_val);
+                        ColumnDef column(
+                            column_record.values[1].str_val,
+                            static_cast<DataType>(column_record.values[2].int_val),
+                            static_cast<size_t>(column_record.values[3].int_val)
+                        );
 
                         columns.push_back(column);
                     }
@@ -208,12 +229,16 @@ bool Catalog::LoadMetadataFromStorage() {
 
                 // 重建表信息
                 if (!columns.empty()) {
-                    auto table_info = std::make_unique<TableInfo>(table_name, columns);
-                    tables_[table_name] = std::move(table_info);
+                    // 确保表名是大写的
+                    std::string upper_table_name = table_name;
+                    std::transform(upper_table_name.begin(), upper_table_name.end(), upper_table_name.begin(), ::toupper);
+
+                    auto table_info = std::make_unique<TableInfo>(upper_table_name, columns);
+                    tables_[upper_table_name] = std::move(table_info);
 
                     // 确保存储引擎中也有对应的表存储
                     if (storage_engine_) {
-                        storage_engine_->CreateTableStorage(table_name);
+                        storage_engine_->CreateTableStorage(upper_table_name);
                     }
                 }
             }

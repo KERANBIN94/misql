@@ -58,13 +58,9 @@ bool SemanticAnalyzer::AnalyzeCreateTableStatement(const CreateTableStatement* s
             return false;
         }
     }
-    
-    // 在目录中创建表
-    if (!catalog_->CreateTable(stmt->table_name, stmt->columns)) {
-        AddError(ErrorType::SEMANTIC_ERROR, "Failed to create table '" + stmt->table_name + "'");
-        return false;
-    }
-    
+
+    // 语义分析只检查语义，不执行实际操作
+    // 表的创建将在执行阶段进行
     return true;
 }
 
